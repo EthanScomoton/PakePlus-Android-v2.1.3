@@ -1,0 +1,9 @@
+{
+    "name": "PakePlus",
+    "version": "1.0",
+    "webUrl": "file:///android_asset/index.html",
+    "userAgent": "",
+    "debug": false,
+    "safeArea": "all",
+    "fullScreen": false
+}

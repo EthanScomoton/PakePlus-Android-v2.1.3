@@ -1,31 +1,31 @@
-#!/bin/bash
-
-# 资源优化脚本
-echo "开始优化资源文件..."
-
-# 进入assets目录
-cd app/src/main/assets
-
-# 压缩JavaScript文件（如果存在压缩工具）
-if command -v uglifyjs &> /dev/null; then
-    echo "压缩JavaScript文件..."
-    uglifyjs main.js -o main.min.js -c -m
-    uglifyjs custom.js -o custom.min.js -c -m
-    mv main.min.js main.js
-    mv custom.min.js custom.js
-fi
-
-# 压缩CSS文件（如果存在压缩工具）
-if command -v cleancss &> /dev/null; then
-    echo "压缩CSS文件..."
-    cleancss -o styles.min.css styles.css
-    mv styles.min.css styles.css
-fi
-
-# 压缩HTML文件（移除注释和多余空白）
-echo "优化HTML文件..."
-sed -i '' 's/<!--.*-->//g' index.html
-sed -i '' 's/[[:space:]]\+/ /g' index.html
-sed -i '' 's/>[[:space:]]*</></g' index.html
-
-echo "资源优化完成！"
+#!/usr/bin/env bash
+# Optional text-only preview. Never edit the app or touch other bundled assets.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+assets="$root/app/src/main/assets"
+test -d "$assets" || { echo 'Missing app assets' >&2; exit 1; }
+mkdir -p "$root/app/build"
+preview="$(mktemp -d "$root/app/build/text-preview.XXXXXX")"
+trap 'rm -rf "$preview"' EXIT
+for file in index.html styles.css main.js custom.js; do
+    src="$assets/$file"
+    dest="$preview/$file"
+    if [[ -L "$src" ]]; then echo "Refusing linked asset $file" >&2; exit 1; fi
+    [[ -f "$src" ]] || continue
+    case "$file" in
+        *.js) if command -v terser >/dev/null; then
+                  terser "$src" -c -m -o "$dest"
+              elif command -v uglifyjs >/dev/null; then
+                  uglifyjs "$src" -c -m -o "$dest"
+              else cp "$src" "$dest"; fi ;;
+        *.css) if command -v cleancss >/dev/null; then
+                   cleancss -o "$dest" "$src"
+               else cp "$src" "$dest"; fi ;;
+        *.html) if command -v html-minifier-terser >/dev/null; then
+                    html-minifier-terser --remove-comments -o "$dest" "$src"
+                else cp "$src" "$dest"; fi ;;
+    esac
+    if [[ -s "$src" && ! -s "$dest" ]]; then echo "No output for $file" >&2; exit 1; fi
+done
+trap - EXIT
+echo "$preview"

@@ -1,347 +1,74 @@
-const fs = require('fs-extra')
-const path = require('path')
-const { execSync } = require('child_process')
-const ppconfig = require('./ppconfig.json')
+'use strict'
+const fs = require('node:fs')
+const sharp = require('sharp')
+const { config, install, local, read, replaceOne, webBundle } = require('./worker-utils.cjs')
 
-function generateAdaptiveIcons(input, output) {
-    const densities = {
-        'mipmap-mdpi': 48,
-        'mipmap-hdpi': 72,
-        'mipmap-xhdpi': 96,
-        'mipmap-xxhdpi': 144,
-        'mipmap-xxxhdpi': 192,
-    }
+const resources = 'app/src/main/res'
+const assets = 'app/src/main/assets'
+const gradle = 'app/build.gradle.kts'
+const manifest = 'app/src/main/AndroidManifest.xml'
+const strings = resources + '/values/strings.xml'
 
-    // icon背景颜色,可设置为none透明
-    const bgColor = '#FFFFFF'
-    // 一般0.75, 前景最大占比（安全区）
-    const foregroundScale = 0.68
-
-    if (!fs.existsSync(output)) {
-        fs.mkdirSync(output, { recursive: true })
-    }
-
-    for (const [folder, size] of Object.entries(densities)) {
-        const dir = path.join(output, folder)
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-
-        const backgroundFile = path.join(dir, 'ic_launcher_background.png')
-        const foregroundFile = path.join(dir, 'ic_launcher_foreground.png')
-
-        // linux只能convert， 背景：纯色填充（全覆盖）
-        execSync(
-            `convert -size ${size}x${size} canvas:"${bgColor}" ${backgroundFile}`
-        )
-
-        // 前景大小 = 图标尺寸 × 0.75
-        const fgSize = Math.round(size * foregroundScale)
-
-        // 前景：缩放到安全区域，居中，四周自动留边
-        execSync(
-            `convert "${input}" -resize ${fgSize}x${fgSize} ` +
-                `-gravity center -background none -extent ${size}x${size} ${foregroundFile}`
-        )
-    }
-
-    // 生成 Adaptive Icon XML (放到 mipmap-anydpi-v26)
-    const anydpiDir = path.join(output, 'mipmap-anydpi-v26')
-    if (!fs.existsSync(anydpiDir)) fs.mkdirSync(anydpiDir, { recursive: true })
-
-    const xml = `<?xml version="1.0" encoding="utf-8"?>
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@mipmap/ic_launcher_background"/>
-    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
-</adaptive-icon>`
-
-    fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), xml, 'utf-8')
-
-    console.log('✅ Adaptive Icons 已生成:', output)
+function androidString(value) {
+    return value.replace(/\\/g, '\\\\').replace(/['"]/g, char => '\\' + char)
+        .replace(/^[?@]/, char => '\\' + char)
+        .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
 
-const updateAppName = async (androidResDir, appName) => {
-    // workerflow build apk name always is app-debug.apk
-    try {
-        const stringsPath = path.join(androidResDir, 'values', 'strings.xml')
-
-        // Check if strings.xml exists
-        const exists = await fs.pathExists(stringsPath)
-        if (!exists) {
-            console.log('⚠️ strings.xml not found, creating a new one')
-            await fs.ensureDir(path.dirname(stringsPath))
-            await fs.writeFile(
-                stringsPath,
-                `<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">${appName}</string>
-</resources>`
-            )
-            console.log(`✅ Created strings.xml with app_name: ${appName}`)
-            return
-        }
-
-        // Read and update existing strings.xml
-        let content = await fs.readFile(stringsPath, 'utf8')
-
-        // Check if app_name already exists
-        if (content.includes('<string name="app_name">')) {
-            content = content.replace(
-                /<string name="app_name">.*?<\/string>/,
-                `<string name="app_name">${appName}</string>`
-            )
-        } else {
-            // Add app_name if it doesn't exist
-            content = content.replace(
-                /<\/resources>/,
-                `    <string name="app_name">${appName}</string>\n</resources>`
-            )
-        }
-
-        await fs.writeFile(stringsPath, content)
-        console.log(`✅ Updated app_name to: ${appName}`)
-    } catch (error) {
-        console.error('❌ Error updating app name:', error)
+async function icons(files, cfg) {
+    const input = fs.readFileSync(local(cfg.input ?? cfg.icon ?? 'app-icon.png'))
+    const meta = await sharp(input).metadata()
+    if (!['png', 'jpeg', 'webp'].includes(meta.format)) throw new Error('Expected a PNG, JPEG or WebP icon')
+    for (const [density, scale] of Object.entries({mdpi:1, hdpi:1.5, xhdpi:2, xxhdpi:3, xxxhdpi:4})) {
+        const folder = resources + '/mipmap-' + density + '/'
+        const size = 108 * scale
+        const fg = Math.round(66 * scale)
+        const background = { r: 0, g: 0, b: 0, alpha: 0 }
+        const canvas = color => sharp({create:{width:size,height:size,channels:4,background:color}})
+        const image = await sharp(input).rotate().resize(fg,fg,{fit:'contain',background}).png().toBuffer()
+        files.set(folder + 'ic_launcher_background.png', await canvas('#ffffff').png().toBuffer())
+        files.set(folder + 'ic_launcher_foreground.png', await canvas(background)
+            .composite([{input:image, gravity:'centre'}]).png().toBuffer())
     }
 }
 
-const updateWebEnv = async (
-    androidResDir,
-    webUrl,
-    debug,
-    webview,
-    safeArea
-) => {
-    try {
-        const { userAgent } = webview
-
-        // Assuming MainActivity.kt is in the standard location
-        const mainActivityPath = path.join(
-            androidResDir.replace('res', ''),
-            'java/com/app/pakeplus/MainActivity.kt'
-        )
-
-        // Check if file exists
-        const exists = await fs.pathExists(mainActivityPath)
-        if (!exists) {
-            console.log(
-                '⚠️ MainActivity.kt not found at expected location:',
-                mainActivityPath
-            )
-            return
-        }
-
-        // Read and update the file
-        let content = await fs.readFile(mainActivityPath, 'utf8')
-
-        // Replace the web URL in the loadUrl call
-        let updatedContent = content.replace(
-            /webView\.loadUrl\(".*?"\)/,
-            `webView.loadUrl("${webUrl}")`
-        )
-        // if debug is true, add debug mode
-        console.log('webview debug to:', debug)
-        if (debug) {
-            updatedContent = updatedContent.replace(
-                'private var debug = false',
-                'private var debug = true'
-            )
-        }
-
-        // update webview userAgent
-        if (userAgent) {
-            updatedContent = updatedContent.replace(
-                '// webView.settings.userAgentString = ""',
-                `webView.settings.userAgentString = "${userAgent}"`
-            )
-        }
-
-        // update safeArea
-        if (safeArea) {
-            if (safeArea === 'all') {
-                console.log('webview debug to all')
-            } else if (safeArea === 'top') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(0, systemBar.top, 0, 0)`
-                )
-            } else if (safeArea === 'bottom') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(0, 0, 0, systemBar.bottom)`
-                )
-            } else if (safeArea === 'left') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(systemBar.left, 0, 0, 0)`
-                )
-            } else if (safeArea === 'right') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(0, 0, systemBar.right, 0)`
-                )
-            } else if (safeArea === 'horizontal') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(systemBar.left, 0, systemBar.right, 0)`
-                )
-            } else if (safeArea === 'vertical') {
-                updatedContent = updatedContent.replace(
-                    'view.setPadding(systemBar.left, systemBar.top, systemBar.right, systemBar.bottom)',
-                    `view.setPadding(0, systemBar.top, 0, systemBar.bottom)`
-                )
-            }
-        }
-
-        await fs.writeFile(mainActivityPath, updatedContent)
-        console.log(`✅ Updated web URL to: ${webUrl}`)
-    } catch (error) {
-        console.error('❌ Error updating web URL:', error)
+async function main() {
+    const cfg = config('android')
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(cfg.id)) {
+        throw new Error('Invalid Android applicationId')
     }
+    // Older generators specify a scratch folder. It is never created or removed.
+    for (const [key, expected] of [['output','res'],['copyTo',resources],['androidResDir',resources]]) {
+        if (cfg[key] !== undefined && local(cfg[key]) !== local(expected)) throw new Error('Unexpected ' + key)
+    }
+    const files = new Map()
+    const existing = JSON.parse(read(assets + '/app.json'))
+    const runtime = {
+        ...existing,
+        name: cfg.showName,
+        version: cfg.version,
+        webUrl: cfg.isHtml ? 'file:///android_asset/pp-web/index.html' : cfg.webUrl,
+        userAgent: cfg.userAgent,
+        debug: cfg.debug,
+        safeArea: cfg.safeArea,
+        fullScreen: cfg.safeArea === 'fullscreen',
+    }
+    files.set(assets + '/app.json', JSON.stringify(runtime, null, 4) + '\n')
+    files.set(strings, replaceOne(read(strings), /<string name="app_name"[^>]*>[\s\S]*?<\/string>/g,
+        () => '<string name="app_name" formatted="false">' + androidString(cfg.showName) + '</string>'))
+    files.set(manifest, replaceOne(read(manifest), /android:usesCleartextTraffic="(?:true|false)"/g,
+        () => 'android:usesCleartextTraffic="' + cfg.webUrl.startsWith('http://') + '"'))
+    const withID = replaceOne(read(gradle), /^(\s*applicationId\s*=\s*)"[^"]*"/gm,
+        (_, prefix) => prefix + JSON.stringify(cfg.id))
+    files.set(gradle, replaceOne(withID, /^(\s*versionName\s*=\s*)"[^"]*"/gm,
+        (_, prefix) => prefix + JSON.stringify(cfg.version)))
+    webBundle(files, assets + '/pp-web', cfg.isHtml)
+    await icons(files, cfg)
+    const count = install(files, cfg)
+    console.log('Android preparation complete (' + count + ' files changed)')
 }
 
-// update build yml
-const updateBuildYml = async (tagName, releaseName, releaseBody) => {
-    try {
-        const buildYmlPath = path.join('.github', 'workflows', 'build.yml')
-        const exists = await fs.pathExists(buildYmlPath)
-        if (!exists) {
-            console.log(
-                '⚠️ build.yml not found at expected location:',
-                buildYmlPath
-            )
-            return
-        }
-
-        // Read the file
-        let content = await fs.readFile(buildYmlPath, 'utf8')
-
-        // Replace all occurrences of PakePlus-v0.0.1
-        const tagUpdate = content.replaceAll('PakePlus-v0.0.1', tagName)
-        const releaseUpdate = tagUpdate.replaceAll(
-            'PakePlus v0.0.1',
-            releaseName
-        )
-        const bodyUpdate = releaseUpdate.replaceAll(
-            'PakePlus ReleaseBody',
-            releaseBody
-        )
-
-        // Write back only if changes were made
-        if (bodyUpdate !== content) {
-            await fs.writeFile(buildYmlPath, bodyUpdate)
-            console.log(`✅ Updated build.yml with new app name: ${tagName}`)
-        } else {
-            console.log('ℹ️ No changes needed in build.yml')
-        }
-    } catch (error) {
-        console.error('❌ Error updating build.yml:', error)
-    }
-}
-
-// set github env
-const setGithubEnv = (name, version, pubBody) => {
-    console.log('setGithubEnv......')
-    const envPath = process.env.GITHUB_ENV
-    if (!envPath) {
-        console.error('GITHUB_ENV is not defined')
-        return
-    }
-    try {
-        const entries = {
-            NAME: name,
-            VERSION: version,
-            PUBBODY: pubBody,
-        }
-        for (const [key, value] of Object.entries(entries)) {
-            if (value !== undefined) {
-                fs.appendFileSync(envPath, `${key}=${value}\n`)
-            }
-        }
-        console.log('✅ Environment variables written to GITHUB_ENV')
-        // 查看env 变量
-        console.log(fs.readFileSync(envPath, 'utf-8'))
-    } catch (err) {
-        console.error('❌ Failed to parse config or write to GITHUB_ENV:', err)
-    }
-    console.log('setGithubEnv success')
-}
-
-// update android applicationId
-const updateAndroidId = async (id) => {
-    const gradlePath = path.join(__dirname, '../app/build.gradle.kts')
-    const exists = await fs.pathExists(gradlePath)
-    if (!exists) {
-        console.log('⚠️ build.gradle.kts not found, creating a new one')
-        return
-    }
-
-    // Read and update the file
-    let content = await fs.readFile(gradlePath, 'utf8')
-
-    // Replace the applicationId
-    const updatedContent = content.replace(
-        /applicationId = ".*?"/,
-        `applicationId = "${id}"`
-    )
-
-    // Write back only if changes were made
-    if (updatedContent !== content) {
-        await fs.writeFile(gradlePath, updatedContent)
-        console.log(`✅ Updated applicationId to: ${id}`)
-    } else {
-        console.log('ℹ️ No changes needed in build.gradle.kts')
-    }
-}
-
-// Main execution
-const main = async () => {
-    const { webview } = ppconfig.phone
-    const {
-        name,
-        version,
-        id,
-        pubBody,
-        input,
-        output,
-        copyTo,
-        webUrl,
-        showName,
-        debug,
-        safeArea,
-    } = ppconfig.android
-
-    const outPath = path.resolve(output)
-    generateAdaptiveIcons(input, outPath)
-
-    const dest = path.resolve(copyTo)
-    await fs.copy(outPath, dest, { overwrite: true })
-    console.log(`📦 Icons copied to Android res dir: ${dest}`)
-
-    // Update app name if provided
-    await updateAppName(dest, showName)
-
-    // Update web URL if provided
-    await updateWebEnv(dest, webUrl, debug, webview, safeArea)
-
-    // 删除根目录的res
-    await fs.remove(outPath)
-
-    // update android applicationId
-    await updateAndroidId(id)
-
-    // set github env
-    setGithubEnv(name, version, pubBody)
-
-    // success
-    console.log('✅ Worker Success')
-}
-
-// run
-;(async () => {
-    try {
-        console.log('🚀 worker start')
-        await main()
-        console.log('🚀 worker end')
-    } catch (error) {
-        console.error('❌ Worker Error:', error)
-    }
-})()
+main().catch(error => {
+    console.error('Android preparation failed:', error.message)
+    process.exitCode = 1
+})

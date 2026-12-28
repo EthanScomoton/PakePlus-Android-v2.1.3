@@ -80,3 +80,9 @@ lint/generated/
 lint/outputs/
 lint/tmp/
 # lint/reports/
+
+# Transient worker files
+/.pake-worker-*/
+.env
+.env.*
+!.env.example
